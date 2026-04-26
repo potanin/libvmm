@@ -184,8 +184,25 @@ static void vgic_dist_reset(struct gic_dist_map *dist)
     dist->typer            = GICD_TYPER; /* RO */
     dist->iidr             = 0x1043B ; /* RO */
 
+    /* Mark the distributor as "enabled" from the guest's perspective by
+     * pre-setting the G1_NS bit (bit 1) in CTLR. Otherwise vgic_dist_
+     * is_enabled() returns false for any IRQ delivered before the guest
+     * writes GICD_CTLR. Harmless — Linux's own CTLR write will OR more
+     * bits in. */
+    dist->ctlr             = GIC_500_GRP1_NS;
+
     dist->enable_set[0]    = 0x0000ffff; /* 16bit RO */
     dist->enable_clr[0]    = 0x0000ffff; /* 16bit RO */
+
+    /* Pre-enable SPI 146 (UARTC serial IRQ) in the dist enable cache.
+     * seL4 delivers this IRQ during early Linux boot — well before the
+     * 8250 driver has called request_irq and written GICD_ISENABLER to
+     * enable it. Without this pre-seed, vgic_dist_set_pending_irq drops
+     * the first delivery; the 8250 FIFO fills; all UART output stalls.
+     * Linux's own gic_dist_config may clear it later via ICENABLER, but
+     * the driver re-enables on request_irq. IRQ 146 → index 4, bit 18
+     * (matches IRQ_IDX/IRQ_BIT macros). */
+    dist->enable_set[4]   |= (1U << 18);
 
     dist->config[0]        = 0xaaaaaaaa; /* RO */
 

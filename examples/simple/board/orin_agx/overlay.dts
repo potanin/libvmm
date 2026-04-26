@@ -1,0 +1,8 @@
+/*
+ * No overlay needed — our linux.dts is already a minimal handwritten guest DTS
+ * that contains only what the VMM exposes. The overlay file pattern is
+ * preserved for symmetry with the other boards (qemu/odroidc4/maaxboard
+ * start from a vendor DTS dump and use overlay.dts to disable nodes).
+ */
+/ {
+};

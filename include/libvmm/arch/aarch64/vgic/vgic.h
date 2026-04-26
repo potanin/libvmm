@@ -26,6 +26,10 @@
 #elif defined(CONFIG_PLAT_ZYNQMP)
 #define GIC_V2
 #define GIC_DIST_PADDR      0xf9010000
+#elif defined(CONFIG_PLAT_ORIN_AGX)
+/* Tegra T234 GICv3 — see orin-agx.dts interrupt-controller@f400000. */
+#define GIC_DIST_PADDR      0x0f400000
+#define GIC_REDIST_PADDR    0x0f440000
 #else
 #error Need to define GIC addresses
 #endif

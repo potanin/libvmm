@@ -10,11 +10,15 @@
 #include <libvmm/libvmm.h>
 
 /*
- * As this is just an example, for simplicity we just make the size of the
- * guest's "RAM" the same for all platforms. For just booting Linux with a
- * simple user-space, 0x10000000 bytes (256MB) is plenty.
+ * Guest RAM size. For BOARD_orin_agx we use 768 MiB so a full distro
+ * initrd (Alpine, later Debian/Ubuntu) has comfortable headroom; other
+ * boards keep the original 256 MiB since they're booting busybox.
  */
+#if defined(BOARD_orin_agx)
+#define GUEST_RAM_SIZE 0x30000000
+#else
 #define GUEST_RAM_SIZE 0x10000000
+#endif
 
 #if defined(BOARD_qemu_virt_aarch64)
 #define GUEST_DTB_VADDR 0x4f000000
@@ -25,6 +29,12 @@
 #elif defined(BOARD_maaxboard)
 #define GUEST_DTB_VADDR 0x4f000000
 #define GUEST_INIT_RAM_DISK_VADDR 0x4c000000
+#elif defined(BOARD_orin_agx)
+/* Guest RAM lives at [0xc2000000..0xd2000000); DTB + initrd must be inside it
+ * or the VMM faults on the initial memcpy. Moved from 0x90000000 to test
+ * whether the DFSC=0 stage-1 fault is PA-bit-pattern-dependent. */
+#define GUEST_DTB_VADDR 0xd1000000
+#define GUEST_INIT_RAM_DISK_VADDR 0xcf000000
 #else
 #error Need to define guest kernel image address and DTB address
 #endif
@@ -39,6 +49,41 @@
 #define SERIAL_IRQ 225
 #elif defined(BOARD_maaxboard)
 #define SERIAL_IRQ 58
+#elif defined(BOARD_orin_agx)
+/* UARTC SPI 114 -> GIC IRQ 32 + 114 = 146. */
+#define SERIAL_IRQ 146
+/* HSP / MGBE / host1x / VIC passthrough IRQs. Channels 2-14 = HSP TOP0 +
+ * AON for the TCU console. Channel 15 = MGBE0 macirq (Phase 1.3 networking).
+ * Channels 16-25 = host1x syncpt0-7 + host1x general + VIC (Phase 2.2
+ * graphics passthrough). Must match the <irq> entries in simple.system.
+ * Table is {microkit_channel, gic_irq}. */
+#define NUM_HSP_IRQS 24
+static const struct { int ch; int irq; } hsp_irq_map[NUM_HSP_IRQS] = {
+    { 2,  208 },  /* SPI 176 HSP TOP0 doorbell */
+    { 3,  152 },  /* SPI 120 HSP TOP0 shared0 */
+    { 4,  153 },  /* SPI 121 HSP TOP0 shared1 */
+    { 5,  154 },  /* SPI 122 HSP TOP0 shared2 */
+    { 6,  155 },  /* SPI 123 HSP TOP0 shared3 */
+    { 7,  156 },  /* SPI 124 HSP TOP0 shared4 */
+    { 8,  157 },  /* SPI 125 HSP TOP0 shared5 */
+    { 9,  158 },  /* SPI 126 HSP TOP0 shared6 */
+    {10,  159 },  /* SPI 127 HSP TOP0 shared7 */
+    {11,  165 },  /* SPI 133 HSP AON shared1 */
+    {12,  166 },  /* SPI 134 HSP AON shared2 */
+    {13,  167 },  /* SPI 135 HSP AON shared3 */
+    {14,  168 },  /* SPI 136 HSP AON shared4 */
+    {15,  416 },  /* SPI 384 MGBE0 macirq */
+    {16,  480 },  /* SPI 448 host1x syncpt0 */
+    {17,  481 },  /* SPI 449 host1x syncpt1 */
+    {18,  482 },  /* SPI 450 host1x syncpt2 */
+    {19,  483 },  /* SPI 451 host1x syncpt3 */
+    {20,  484 },  /* SPI 452 host1x syncpt4 */
+    {21,  485 },  /* SPI 453 host1x syncpt5 */
+    {22,  486 },  /* SPI 454 host1x syncpt6 */
+    {23,  487 },  /* SPI 455 host1x syncpt7 */
+    {24,  295 },  /* SPI 263 host1x general */
+    {25,  238 },  /* SPI 206 VIC */
+};
 #else
 #error Need to define serial interrupt
 #endif
@@ -88,6 +133,14 @@ void init(void)
     success = virq_register(GUEST_BOOT_VCPU_ID, SERIAL_IRQ, &serial_ack, NULL);
     /* Just in case there is already an interrupt available to handle, we ack it here. */
     microkit_irq_ack(SERIAL_IRQ_CH);
+#if defined(BOARD_orin_agx)
+    /* Register passthrough for each HSP IRQ so Linux's tegra-hsp-mbox and
+     * tegra-tcu drivers can see doorbell + shared-mailbox interrupts and
+     * handle TCU input/output. */
+    for (int i = 0; i < NUM_HSP_IRQS; i++) {
+        virq_register_passthrough(GUEST_BOOT_VCPU_ID, hsp_irq_map[i].irq, hsp_irq_map[i].ch);
+    }
+#endif
     /* Finally start the guest */
     guest_start(kernel_pc, GUEST_DTB_VADDR, GUEST_INIT_RAM_DISK_VADDR);
 }
@@ -103,7 +156,16 @@ void notified(microkit_channel ch)
         break;
     }
     default:
+#if defined(BOARD_orin_agx)
+        /* HSP passthrough IRQs — forward to guest without per-channel
+         * switching via the libvmm passthrough map. */
+        if (!virq_handle_passthrough(ch)) {
+            LOG_VMM_ERR("passthrough IRQ ch=0x%lx handling failed\n", ch);
+        }
+#else
         printf("Unexpected channel, ch: 0x%lx\n", ch);
+#endif
+        break;
     }
 }
 

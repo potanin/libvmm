@@ -96,5 +96,39 @@ uintptr_t linux_setup_images(uintptr_t ram_start,
     LOG_VMM("Copying guest initial RAM disk to 0x%x (0x%x bytes)\n", initrd_dest, initrd_size);
     memcpy((char *)initrd_dest, (char *)initrd_src, initrd_size);
 
+    /* Flush the guest RAM range we just wrote so the guest (with its MMU off
+     * at entry) sees coherent data, even if the VMM's stage-1 mapping was
+     * write-back cacheable. `dc cvac` cleans-to-PoC for each 64-byte line. */
+    uintptr_t flush_start = ram_start;
+    uintptr_t flush_end = ram_start + 0x10000000; /* 256 MiB guest RAM */
+    for (uintptr_t p = flush_start; p < flush_end; p += 64) {
+        __asm__ volatile ("dc cvac, %0" :: "r"(p) : "memory");
+    }
+    __asm__ volatile ("dsb sy" ::: "memory");
+
+    /* Stage-1 write probe: write a known pattern at guest IPA
+     * ram_start + 0x8ad000 (same offset into guest RAM as the previously-
+     * observed faulting PA when guest RAM was at 0x90000000). This tests
+     * the VMM's stage-1 map + physical RAM writability. Note: this does
+     * NOT exercise stage-2 (VMM PDs run at EL0 under seL4; they access
+     * guest RAM via seL4-managed stage-1, not via the guest's stage-2). */
+    {
+        uintptr_t probe_ipa = ram_start + 0x8ad000;
+        volatile uint64_t *probe = (volatile uint64_t *)probe_ipa;
+        uint64_t pattern = 0xDEADBEEFCAFEBABEULL;
+        uint64_t before = probe[0];
+        probe[0] = pattern;
+        __asm__ volatile ("dc civac, %0" :: "r"(probe) : "memory");
+        __asm__ volatile ("dsb sy" ::: "memory");
+        uint64_t readback = probe[0];
+        LOG_VMM("[probe] ipa=0x%lx before=0x%lx wrote=0x%lx readback=0x%lx %s\n",
+                probe_ipa, before, pattern, readback,
+                readback == pattern ? "OK" : "MISMATCH");
+        /* Restore original contents so Linux sees its own image bytes. */
+        probe[0] = before;
+        __asm__ volatile ("dc civac, %0" :: "r"(probe) : "memory");
+        __asm__ volatile ("dsb sy" ::: "memory");
+    }
+
     return kernel_dest;
 }

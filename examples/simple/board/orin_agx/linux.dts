@@ -1,0 +1,306 @@
+/dts-v1/;
+
+/*
+ * Minimal device tree for a Linux guest under libvmm on the Jetson AGX Orin.
+ * Describes only what the VMM exposes:
+ *   - 256 MiB RAM at 0x90000000
+ *   - Tegra T234 GICv3 at 0x0f400000 (dist) / 0x0f440000 (redist)
+ *     (vgic_v3 emulates both — guest accesses fault to the VMM)
+ *   - UARTC at 0xc280000 (Tegra HSUART) for the console
+ *   - PSCI for SMP/CPU control (we only have one vCPU; PSCI traps to the VMM)
+ *   - ARM generic timer (PPI vtimer = IRQ 27)
+ */
+
+/ {
+    interrupt-parent = <0x01>;
+    #address-cells = <0x02>;
+    #size-cells = <0x02>;
+    compatible = "linux,dummy-virt";
+    model = "Jetson AGX Orin libvmm guest";
+
+    chosen {
+        linux,stdout-path = "/serial@c280000";
+        stdout-path = "/serial@c280000";
+        /* initrd is loaded by the VMM at GUEST_INIT_RAM_DISK_VADDR
+         * (0xcf000000 — see examples/simple/vmm.c). End is generously
+         * over-estimated (16 MiB); Linux uses the cpio header to find the
+         * actual end, so over-reserving is fine. Must be >= actual initrd
+         * size or unpacking fails with "read error". */
+        linux,initrd-start = <0x00 0xcf000000>;
+        linux,initrd-end   = <0x00 0xd0000000>;
+        /* Empirical sweet spot: earlycon + console=ttyS0 keeps host
+         * -> guest input flowing through TCU. Setting console=ttyTCU0
+         * alone (which would give cleaner single-stream output) breaks
+         * input even with trigger=level on the HSP IRQs — typed bytes
+         * never appear at the busybox shell. Cause not yet understood;
+         * possibly tegra-tcu console-mode writes saturate the shared
+         * HSP IRQ path and starve RX. Stay on ttyS0 + accept a brief
+         * one-time duplication during the earlycon -> ttyS0 takeover.
+         * Dropped: keep_bootcon (causes ongoing earlycon+ttyS0 double
+         * writes to UARTC), debug/ignore_loglevel/initcall_debug/dyndbg
+         * (bringup verbosity, no longer needed).
+         * nosmp/maxcpus=1: 1 vCPU. nokaslr: stage-2 + random KVA = pain. */
+        bootargs = "earlycon=uart8250,mmio32,0xc280000,115200n8 console=ttyS0,115200n8 root=/dev/ram0 rdinit=/init nosmp maxcpus=1 pci=nomsi nokaslr";
+    };
+
+    cpus {
+        #address-cells = <0x01>;
+        #size-cells = <0x00>;
+
+        cpu@0 {
+            device_type = "cpu";
+            compatible = "arm,cortex-a78";
+            reg = <0x00>;
+            enable-method = "psci";
+        };
+    };
+
+    psci {
+        compatible = "arm,psci-1.0\0arm,psci-0.2\0arm,psci";
+        method = "smc";
+        cpu_suspend = <0xc4000001>;
+        cpu_off = <0x84000002>;
+        cpu_on = <0xc4000003>;
+        migrate = <0xc4000005>;
+    };
+
+    timer {
+        compatible = "arm,armv8-timer";
+        /* IRQ types: PPI = 1; flag 0xf08 = level low, all CPUs */
+        interrupts = <0x01 0x0d 0xf08
+                      0x01 0x0e 0xf08
+                      0x01 0x0b 0xf08
+                      0x01 0x0a 0xf08>;
+        always-on;
+    };
+
+    intc: interrupt-controller@f400000 {
+        compatible = "arm,gic-v3";
+        #interrupt-cells = <0x03>;
+        #address-cells = <0x02>;
+        #size-cells = <0x02>;
+        ranges;
+        interrupt-controller;
+        /* dist  : 0x10000  redist : 0x20000 (single CPU) */
+        reg = <0x00 0x0f400000 0x00 0x10000
+               0x00 0x0f440000 0x00 0x20000>;
+        phandle = <0x01>;
+    };
+
+    memory@c2000000 {
+        device_type = "memory";
+        /* 768 MiB — must match guest_ram in simple.system. Was 256 MiB
+         * (0x10000000) — userspace OOM-killed gcc during Phase 2.2
+         * testing because Linux only saw the first quarter of the bank. */
+        reg = <0x00 0xc2000000 0x00 0x30000000>;
+    };
+
+    serial@c280000 {
+        compatible = "ns16550a";
+        reg = <0x00 0x0c280000 0x00 0x10000>;
+        reg-shift = <0x02>;
+        reg-io-width = <0x04>;
+        /* SPI 114 = GIC IRQ 146; in GIC binding: type=SPI(0), num=114, level-high(0x04). */
+        interrupts = <0x00 0x72 0x04>;
+        clock-frequency = <408000000>;
+        status = "okay";
+    };
+
+    /* Tegra Combined UART — bidirectional console via HSP mailboxes.
+     * Path: host /dev/ttyACM0 ↔ SPE ↔ HSP SM mailboxes ↔ tegra-tcu ↔
+     * /dev/ttyTCU0 inside the guest. simple.system passes through
+     * hsp_top0 (0x03c00000), hsp_aon (0x0c150000), and SPIs 120-127,
+     * 133-136, 176 to make this work. */
+    hsp_top0: hsp@3c00000 {
+        compatible = "nvidia,tegra234-hsp\0nvidia,tegra194-hsp";
+        reg = <0x00 0x03c00000 0x00 0xa0000>;
+        interrupts = <0x00 0xb0 0x04   /* SPI 176 — doorbell */
+                      0x00 0x78 0x04   /* SPI 120 — shared0  */
+                      0x00 0x79 0x04   /* SPI 121 — shared1  */
+                      0x00 0x7a 0x04   /* SPI 122 — shared2  */
+                      0x00 0x7b 0x04   /* SPI 123 — shared3  */
+                      0x00 0x7c 0x04   /* SPI 124 — shared4  */
+                      0x00 0x7d 0x04   /* SPI 125 — shared5  */
+                      0x00 0x7e 0x04   /* SPI 126 — shared6  */
+                      0x00 0x7f 0x04>; /* SPI 127 — shared7  */
+        interrupt-names = "doorbell", "shared0", "shared1", "shared2",
+                          "shared3", "shared4", "shared5", "shared6",
+                          "shared7";
+        #mbox-cells = <0x02>;
+        status = "okay";
+    };
+
+    hsp_aon: hsp@c150000 {
+        compatible = "nvidia,tegra234-hsp\0nvidia,tegra194-hsp";
+        reg = <0x00 0x0c150000 0x00 0x90000>;
+        interrupts = <0x00 0x85 0x04   /* SPI 133 — shared1 */
+                      0x00 0x86 0x04   /* SPI 134 — shared2 */
+                      0x00 0x87 0x04   /* SPI 135 — shared3 */
+                      0x00 0x88 0x04>; /* SPI 136 — shared4 */
+        interrupt-names = "shared1", "shared2", "shared3", "shared4";
+        #mbox-cells = <0x02>;
+        status = "okay";
+    };
+
+    tcu: serial {
+        compatible = "nvidia,tegra234-tcu\0nvidia,tegra194-tcu";
+        /* Matches mainline tegra234.dtsi: rx via hsp_top0, tx via hsp_aon.
+         * TEGRA_HSP_MBOX_TYPE_SM=1, SM_RX(0)=0, SM_TX(1)=1|BIT(31)=0x80000001.
+         * (tegra186-hsp.h: HSP_MBOX_TYPE_SM is 0x1, not 0x2 — driver's
+         * sm_xlate rejects anything else with -ENODEV.) */
+        mboxes = <&hsp_top0 0x01 0x00
+                  &hsp_aon  0x01 0x80000001>;
+        mbox-names = "rx", "tx";
+        status = "okay";
+    };
+
+    /* BPMP IPC shared-memory pool. We only passthrough the two 4 KiB pages
+     * (cpu-bpmp-tx, cpu-bpmp-rx) inside the larger T234 SYSRAM at 0x40000000;
+     * the simplified mmio-sram parent here is sized to those two pages so
+     * the driver doesn't try to ioremap the full 512 KiB SYSRAM (which we
+     * don't expose). */
+    sram@40070000 {
+        compatible = "nvidia,tegra194-sysram\0mmio-sram";
+        reg = <0x00 0x40070000 0x00 0x2000>;
+        #address-cells = <0x01>;
+        #size-cells = <0x01>;
+        ranges = <0x00 0x00 0x40070000 0x2000>;
+        no-memory-wc;
+
+        cpu_bpmp_tx: shmem@0 {
+            reg = <0x00 0x1000>;
+            label = "cpu-bpmp-tx";
+            pool;
+            phandle = <0x10>;
+        };
+
+        cpu_bpmp_rx: shmem@1000 {
+            reg = <0x1000 0x1000>;
+            label = "cpu-bpmp-rx";
+            pool;
+            phandle = <0x11>;
+        };
+    };
+
+    /* BPMP-FW client. Once the tegra-bpmp driver probes successfully, it
+     * registers clk / reset / power-domain providers that the rest of the
+     * device tree (mgbe, etc.) can use. mboxes refer to hsp_top0's doorbell
+     * (TEGRA_HSP_MBOX_TYPE_DB=0) with master=BPMP=19 (TEGRA_HSP_DB_MASTER_BPMP). */
+    bpmp: bpmp {
+        compatible = "nvidia,tegra234-bpmp\0nvidia,tegra186-bpmp";
+        mboxes = <&hsp_top0 0x00 0x13>;
+        shmem = <&cpu_bpmp_tx>, <&cpu_bpmp_rx>;
+        #clock-cells = <0x01>;
+        #reset-cells = <0x01>;
+        #power-domain-cells = <0x01>;
+        phandle = <0x12>;
+    };
+
+    /* host1x@13e00000 — Tegra graphics fabric. Provides syncpt + channel
+     * registers used by all client units (VIC, NVDEC, GPU). 3 reg ranges
+     * (common, hypervisor, vm), 9 IRQs (8 syncpt + 1 host1x), one BPMP
+     * clock. We omit `iommus` and the 16-line `iommu-map` from mainline:
+     * relying on identity-mapped guest_ram + SMMU bypass-by-default for
+     * DMA, same as MGBE0 in Phase 1.3. */
+    host1x: host1x@13e00000 {
+        compatible = "nvidia,tegra234-host1x";
+        reg = <0x00 0x13e00000 0x00 0x10000
+               0x00 0x13e10000 0x00 0x10000
+               0x00 0x13e40000 0x00 0x10000>;
+        reg-names = "common", "hypervisor", "vm";
+        /* SPI 448-455 = GIC 480-487 (syncpt0..7). SPI 263 = GIC 295 (host1x). */
+        interrupts = <0x00 0x1c0 0x04   /* SPI 448 syncpt0 */
+                      0x00 0x1c1 0x04   /* SPI 449 syncpt1 */
+                      0x00 0x1c2 0x04   /* SPI 450 syncpt2 */
+                      0x00 0x1c3 0x04   /* SPI 451 syncpt3 */
+                      0x00 0x1c4 0x04   /* SPI 452 syncpt4 */
+                      0x00 0x1c5 0x04   /* SPI 453 syncpt5 */
+                      0x00 0x1c6 0x04   /* SPI 454 syncpt6 */
+                      0x00 0x1c7 0x04   /* SPI 455 syncpt7 */
+                      0x00 0x107 0x04>; /* SPI 263 host1x  */
+        interrupt-names = "syncpt0", "syncpt1", "syncpt2", "syncpt3",
+                          "syncpt4", "syncpt5", "syncpt6", "syncpt7", "host1x";
+        clocks = <&bpmp 46>;          /* TEGRA234_CLK_HOST1X */
+        clock-names = "host1x";
+        dma-coherent;
+
+        #address-cells = <0x02>;
+        #size-cells = <0x02>;
+        /* Translation window from parent (CPU) addresses to host1x children:
+         * passes [0x14800000, 0x16800000) through unchanged so VIC at
+         * 0x15340000 lands at the right spot. */
+        ranges = <0x00 0x14800000 0x00 0x14800000 0x00 0x02000000>;
+
+        status = "okay";
+
+        /* VIC (Visual Image Compositor) — 2D blit / colour-conversion
+         * engine, host1x client. Mainline `nvidia,tegra234-vic` binding,
+         * driver in drivers/gpu/drm/tegra/vic.c. */
+        vic@15340000 {
+            compatible = "nvidia,tegra234-vic";
+            reg = <0x00 0x15340000 0x00 0x40000>;
+            interrupts = <0x00 0xce 0x04>;        /* SPI 206, level-high */
+            clocks = <&bpmp 167>;                  /* TEGRA234_CLK_VIC */
+            clock-names = "vic";
+            resets = <&bpmp 113>;                  /* TEGRA234_RESET_VIC */
+            reset-names = "vic";
+            power-domains = <&bpmp 29>;            /* TEGRA234_POWER_DOMAIN_VIC */
+            dma-coherent;
+            status = "okay";
+        };
+    };
+
+    /* MGBE0 — the AGX Orin Devkit's 10 GbE port (RJ-45). Mainline
+     * tegra234.dtsi binding, dwmac-tegra glue driver in the guest kernel.
+     * Three reg ranges: hypervisor wrapper, MAC, XPCS PCS.
+     * 12 clocks via BPMP, 2 resets via BPMP. iommus / power-domains /
+     * interconnects intentionally omitted: rely on identity-mapped
+     * guest_ram + SMMU bypass-by-default for first-pass DMA, and the
+     * driver tolerates missing power-domain (just warns).
+     * PHY is an Aquantia AQR113C clause-45 device at MDIO addr 0,
+     * USXGMII to the SoC. */
+    mgbe0: ethernet@6800000 {
+        compatible = "nvidia,tegra234-mgbe";
+        reg = <0x00 0x06800000 0x00 0x10000
+               0x00 0x06810000 0x00 0x10000
+               0x00 0x068a0000 0x00 0x10000>;
+        reg-names = "hypervisor", "mac", "xpcs";
+        interrupts = <0x00 0x180 0x04>;       /* SPI 384, level-high */
+        interrupt-names = "common";
+        clocks = <&bpmp 380   /* MGBE0_APP        ("mgbe") */
+                  &bpmp 377   /* MGBE0_MAC        ("mac") */
+                  &bpmp 376   /* MGBE0_MAC_DIVIDER */
+                  &bpmp 381   /* MGBE0_PTP_REF */
+                  &bpmp 357   /* MGBE0_RX_INPUT_M */
+                  &bpmp 248   /* MGBE0_RX_INPUT */
+                  &bpmp 374   /* MGBE0_TX */
+                  &bpmp 379   /* MGBE0_EEE_PCS */
+                  &bpmp 369   /* MGBE0_RX_PCS_INPUT */
+                  &bpmp 361   /* MGBE0_RX_PCS_M */
+                  &bpmp 373   /* MGBE0_RX_PCS */
+                  &bpmp 375>; /* MGBE0_TX_PCS */
+        clock-names = "mgbe", "mac", "mac-divider", "ptp-ref", "rx-input-m",
+                      "rx-input", "tx", "eee-pcs", "rx-pcs-input", "rx-pcs-m",
+                      "rx-pcs", "tx-pcs";
+        resets = <&bpmp 46    /* MGBE0_MAC */
+                  &bpmp 45>;  /* MGBE0_PCS */
+        reset-names = "mac", "pcs";
+        phy-handle = <&mgbe0_phy>;
+        phy-mode = "usxgmii";
+        /* Locally-administered MAC (bit 1 of first octet set, bit 0 clear)
+         * so DHCP hands the libvmm guest the same lease across reboots. */
+        local-mac-address = [02 c2 0a 00 01 01];
+        status = "okay";
+
+        mdio {
+            #address-cells = <0x01>;
+            #size-cells = <0x00>;
+            mgbe0_phy: phy@0 {
+                compatible = "ethernet-phy-ieee802.3-c45";
+                reg = <0x00>;
+                #phy-cells = <0x00>;
+                phandle = <0x13>;
+            };
+        };
+    };
+};

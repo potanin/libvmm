@@ -288,12 +288,16 @@ bool fault_handle_vppi_event(size_t vcpu_id)
 {
     uint64_t ppi_irq = microkit_mr_get(seL4_VPPIEvent_IRQ);
     // We directly inject the interrupt assuming it has been previously registered.
-    // If not the interrupt will dropped by the VM.
+    // If not the interrupt will be dropped by the VM.
     bool success = vgic_inject_irq(vcpu_id, ppi_irq);
     if (!success) {
-        // @ivanv, make a note that when having a lot of printing on it can cause this error
-        LOG_VMM_ERR("VPPI IRQ %lu dropped on vCPU %d\n", ppi_irq, vcpu_id);
-        // Acknowledge to unmask it as our guest will not use the interrupt
+        // Silently ack — during very early guest boot seL4 injects the
+        // vtimer PPI at tick rate (~1 kHz) but Linux disables the IRQ
+        // during gic_cpu_init and doesn't re-enable it until arch_timer
+        // registration much later. Logging an error per drop turned each
+        // drop into hundreds of characters of UART traffic at 115200
+        // baud, effectively stalling the guest. The drop itself is
+        // benign — seL4 will re-inject on the next tick.
         microkit_vcpu_arm_ack_vppi(vcpu_id, ppi_irq);
     }
 
@@ -415,6 +419,63 @@ static bool fault_handle_registered_vm_exceptions(size_t vcpu_id, uintptr_t addr
     return false;
 }
 
+/* Walk the guest's TTBR1 stage-1 tables for VA `kva` and print the descriptor
+ * at each level. Supports 4 KiB granule with VA_BITS in {39, 42, 48}. The
+ * starting level is derived from T1SZ: VA_BITS=39 starts at L1 (3 levels),
+ * VA_BITS=42/48 start at L0 (4 levels). The guest's PAs are direct IPAs into
+ * our guest_ram mapping at 0x90000000, so we can dereference them as-is as
+ * long as they land inside [0x90000000, 0xa0000000). */
+extern uintptr_t guest_ram_vaddr;
+static void dump_guest_stage1(uintptr_t ttbr1, uintptr_t kva, uint64_t tcr)
+{
+    /* guest_ram_vaddr is the VMM VA where guest RAM is mapped — identical
+     * to the guest IPA base in our simple.system (same vaddr for both sides
+     * of the mapping). Size is fixed 256 MiB. */
+    uintptr_t ram_base = guest_ram_vaddr;
+    uintptr_t ram_top  = guest_ram_vaddr + 0x10000000UL;
+    uint8_t t1sz = (tcr >> 16) & 0x3f;
+    unsigned va_bits = t1sz ? (64u - t1sz) : 39u;
+    int start_lvl;
+    if (va_bits >= 40 && va_bits <= 48) {
+        start_lvl = 0;  /* 4-level walk, L0..L3 */
+    } else {
+        start_lvl = 1;  /* 3-level walk, L1..L3 (VA_BITS ~= 39) */
+    }
+    LOG_VMM("[dump-pt] TTBR1=0x%lx kva=0x%lx T1SZ=%u va_bits=%u start_lvl=L%d\n",
+            ttbr1, kva, t1sz, va_bits, start_lvl);
+    uintptr_t pa = ttbr1 & ~0xfffUL;
+    unsigned idxs[4];
+    idxs[0] = (unsigned)((kva >> 39) & 0x1ff);
+    idxs[1] = (unsigned)((kva >> 30) & 0x1ff);
+    idxs[2] = (unsigned)((kva >> 21) & 0x1ff);
+    idxs[3] = (unsigned)((kva >> 12) & 0x1ff);
+    LOG_VMM("[dump-pt] l0=%u l1=%u l2=%u l3=%u\n", idxs[0], idxs[1], idxs[2], idxs[3]);
+    for (int lvl = start_lvl; lvl <= 3; lvl++) {
+        unsigned idx = idxs[lvl];
+        if (pa < ram_base || pa >= ram_top) {
+            LOG_VMM("[dump-pt] l%d pa=0x%lx OUT OF GUEST RAM — stop\n", lvl, pa);
+            return;
+        }
+        uintptr_t host = guest_ram_vaddr + (pa - ram_base);
+        uint64_t *tbl = (uint64_t *)host;
+        uint64_t desc = tbl[idx];
+        LOG_VMM("[dump-pt] l%d tbl_pa=0x%lx idx=%u desc=0x%lx\n", lvl, pa, idx, desc);
+        if ((desc & 0x1) == 0) {
+            LOG_VMM("[dump-pt] l%d INVALID descriptor\n", lvl);
+            return;
+        }
+        if ((desc & 0x2) == 0) {
+            /* Block descriptor — OA is in bits [47:lvl_shift]. */
+            LOG_VMM("[dump-pt] l%d BLOCK OA=0x%lx attrs_hi=0x%lx\n", lvl,
+                    desc & 0x0000fffffffff000UL,
+                    (desc >> 48) & 0xffffUL);
+            return;
+        }
+        /* Table descriptor — next-level table PA is in bits [47:12]. */
+        pa = desc & 0x0000fffffffff000UL;
+    }
+}
+
 bool fault_handle_vm_exception(size_t vcpu_id)
 {
     uintptr_t addr = microkit_mr_get(seL4_VMFault_Addr);
@@ -439,6 +500,12 @@ bool fault_handle_vm_exception(size_t vcpu_id)
                     addr, fsr, ip, is_prefetch ? "true" : "false", is_write ? "true" : "false");
         tcb_print_regs(vcpu_id);
         vcpu_print_regs(vcpu_id);
+        /* Dump the stage-1 page table walk for the *guest-saved* FAR — that's
+         * the primary fault Linux caught before it cascaded to 0x200 here. */
+        uintptr_t ttbr1 = microkit_vcpu_arm_read_reg(vcpu_id, seL4_VCPUReg_TTBR1);
+        uintptr_t far_el1 = microkit_vcpu_arm_read_reg(vcpu_id, seL4_VCPUReg_FAR);
+        uint64_t tcr = microkit_vcpu_arm_read_reg(vcpu_id, seL4_VCPUReg_TCR);
+        if (ttbr1 && far_el1) dump_guest_stage1(ttbr1, far_el1, tcr);
     } else {
         return fault_advance_vcpu(vcpu_id, &regs);
     }
@@ -449,6 +516,22 @@ bool fault_handle_vm_exception(size_t vcpu_id)
 bool fault_handle(size_t vcpu_id, microkit_msginfo msginfo)
 {
     size_t label = microkit_msginfo_get_label(msginfo);
+    /* Per-fault trace logging was ~100 chars each at 115200 baud, enough
+     * to stall an early Linux guest while thousands of vGIC MMIO faults
+     * and vPPI vtimer injections are streaming through. Leave commented
+     * out — re-enable temporarily when debugging a specific trap. */
+#if 0
+    if (label == seL4_Fault_VMFault) {
+        uintptr_t addr = microkit_mr_get(seL4_VMFault_Addr);
+        size_t ip = microkit_mr_get(seL4_VMFault_IP);
+        LOG_VMM("[trace] fault=VMFault vcpu=%lu addr=0x%lx ip=0x%lx\n", vcpu_id, addr, ip);
+    } else if (label == seL4_Fault_VCPUFault) {
+        uint64_t hsr = microkit_mr_get(seL4_VCPUFault_HSR);
+        LOG_VMM("[trace] fault=VCPUFault vcpu=%lu hsr=0x%lx ec=0x%lx\n", vcpu_id, hsr, (hsr >> 26) & 0x3f);
+    } else {
+        LOG_VMM("[trace] fault=label=0x%lx vcpu=%lu\n", label, vcpu_id);
+    }
+#endif
     bool success = false;
     switch (label) {
     case seL4_Fault_VMFault:

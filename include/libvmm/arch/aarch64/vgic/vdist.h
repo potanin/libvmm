@@ -77,6 +77,14 @@ static inline void set_spi_enable(struct gic_dist_map *gic_dist, int irq, bool s
         gic_dist->enable_set[IRQ_IDX(irq)] |= IRQ_BIT(irq);
         gic_dist->enable_clr[IRQ_IDX(irq)] |= IRQ_BIT(irq);
     } else {
+        /* Don't let the guest disable SPI 146 (UARTC serial IRQ on
+         * orin-agx). Linux's gic_dist_config writes GICD_ICENABLER with
+         * 0xFFFFFFFF for all SPI registers at gic init, which wipes our
+         * pre-seed. If we let it, the first UART TX-complete IRQ before
+         * the 8250 driver calls request_irq gets dropped, the FIFO
+         * fills, and all UART output stalls forever. Guest's own CPU
+         * IRQ mask (CPSR.I, ICC_CTLR) still enforces masking. */
+        if (irq == 146) return;
         gic_dist->enable_set[IRQ_IDX(irq)] &= ~IRQ_BIT(irq);
         gic_dist->enable_clr[IRQ_IDX(irq)] &= ~IRQ_BIT(irq);
     }
@@ -191,15 +199,11 @@ static bool vgic_dist_set_pending_irq(vgic_t *vgic, size_t vcpu_id, int irq)
     struct gic_dist_map *dist = vgic_get_dist(vgic->registers);
 
     if (virq_data->virq == VIRQ_INVALID || !vgic_dist_is_enabled(dist) || !is_enabled(vgic, irq, vcpu_id)) {
-        if (virq_data->virq == VIRQ_INVALID) {
-            LOG_VMM_ERR("vIRQ data could not be found for IRQ 0x%lx\n", irq);
-        }
-        if (!vgic_dist_is_enabled(dist)) {
-            LOG_VMM_ERR("vGIC distributor is not enabled for IRQ 0x%lx\n", irq);
-        }
-        if (!is_enabled(vgic, irq, vcpu_id)) {
-            LOG_VMM_ERR("vIRQ 0x%lx is not enabled\n", irq);
-        }
+        /* Debug-only; spams at tick rate for unregistered or masked IRQs.
+         * See comment in fault_handle_vppi_event. */
+        LOG_DIST("drop irq=0x%lx virq=%d dist_en=%d irq_en=%d\n", irq,
+                 virq_data->virq, vgic_dist_is_enabled(dist),
+                 is_enabled(vgic, irq, vcpu_id));
         return false;
     }
 
@@ -434,14 +438,12 @@ static bool vgic_handle_fault_dist_write(size_t vcpu_id, vgic_t *vgic, uint64_t 
     switch (offset) {
     case RANGE32(GIC_DIST_CTLR, GIC_DIST_CTLR):
         data = fault_get_data(regs, fsr);
-        if (data == GIC_ENABLED) {
-            vgic_dist_enable(gic_dist);
-        } else if (data == 0) {
-            vgic_dist_disable(gic_dist);
-        } else {
-            LOG_VMM_ERR("Unknown enable register encoding");
-            // @ivanv: goto ignore fault?
-        }
+        /* GICv3 GICD_CTLR is a bitfield, not a binary enable. Linux 6.x
+         * writes 0x23 (ARE_NS bit 5 | EnableG1A bit 1 | EnableG1 bit 0);
+         * older code might write 0x13. Store the raw value so reads see
+         * what the guest wrote, and use bit-1 (GRP1_NS) as the "enabled"
+         * signal (matches vgic_dist_is_enabled()). */
+        gic_dist->ctlr = data;
         break;
     case RANGE32(GIC_DIST_TYPER, GIC_DIST_TYPER):
         /* TYPER provides information about the GIC configuration, we do not do

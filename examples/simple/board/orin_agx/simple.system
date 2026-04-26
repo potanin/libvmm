@@ -1,0 +1,127 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Copyright 2026, alex (porting libvmm simple example to Jetson AGX Orin).
+
+  SPDX-License-Identifier: BSD-2-Clause
+
+  AGX Orin port of the libvmm simple example.
+    - Guest RAM: 256 MiB at 0xc2000000 (upper DRAM bank past the firmware
+      carve-out at 0xbe000000-0xc2000000 per overlay-orin-agx.dts). Also
+      tested at 0x90000000 (lower DRAM bank): identical DFSC=0 fault — not
+      PA-region dependent.
+    - GIC: distributor 0x0f400000, redistributor 0x0f440000 — both owned by
+      seL4, so we DO NOT pass through. vgic_v3 emulates them via stage-2
+      faults.
+    - Serial: UARTC at 0xc280000 (Tegra HSUART). Output reaches /dev/ttyACM0
+      via the on-SoC TCU/SPE path. RX from /dev/ttyACM0 doesn't reach URBR
+      on AGX (see part3 notes), so guest console is TX-only until we port
+      the HSP mailbox path.
+    - SERIAL_IRQ: SPI 114 -> GIC 32+114 = 146 (UARTC).
+-->
+<system>
+    <!-- Guest RAM — upper DRAM bank past the firmware carve-out. -->
+    <!-- 768 MiB guest RAM at 0xc2000000 — fits within the available phys
+         bank [0xc2000000..0x100000000) (~992 MiB). Up from 256 MiB so a
+         real Alpine/Debian rootfs has comfortable headroom. -->
+    <memory_region name="guest_ram" size="0x30_000_000" page_size="0x200_000"
+                   phys_addr="0xc2000000" />
+    <!-- UARTC mapped through to the guest. -->
+    <memory_region name="serial" size="0x1000" phys_addr="0xc280000" />
+    <!-- HSP (Hardware Synchronization Primitives) passthrough for the Tegra
+         Combined UART driver (drivers/tty/serial/tegra-tcu.c). This is the
+         path that delivers USB-CDC input to the guest — host keystrokes on
+         /dev/ttyACM0 arrive here via the SPE→HSP mailbox. Output goes via
+         the HSP AON mailbox back to the SPE, then USB-CDC out.
+         hsp_top0 covers 640 KiB at 0x03c00000 (shared mailboxes + doorbells).
+         hsp_aon  covers 576 KiB at 0x0c150000 (always-on HSP). -->
+    <memory_region name="hsp_top0" size="0xa0000" phys_addr="0x03c00000" />
+    <memory_region name="hsp_aon"  size="0x90000" phys_addr="0x0c150000" />
+    <!-- BPMP IPC shared-memory pages in SYSRAM. tegra-bpmp driver in the
+         guest writes requests to cpu-bpmp-tx and reads responses from
+         cpu-bpmp-rx, with HSP doorbell DB3 master=BPMP signalling.
+         Required for Linux clk_get/reset_control APIs to reach BPMP-FW. -->
+    <memory_region name="bpmp_tx" size="0x1000" phys_addr="0x40070000" />
+    <memory_region name="bpmp_rx" size="0x1000" phys_addr="0x40071000" />
+    <!-- MGBE0 — the dev kit's 10 GbE on the RJ-45. Three MMIO ranges per
+         mainline tegra234.dtsi: hypervisor wrapper, MAC core, XPCS PCS.
+         IOMMU intentionally NOT plumbed: rely on identity-mapped guest_ram
+         and SMMU bypass-by-default for first-pass DMA. -->
+    <memory_region name="mgbe0_hv"   size="0x10000" phys_addr="0x06800000" />
+    <memory_region name="mgbe0_mac"  size="0x10000" phys_addr="0x06810000" />
+    <memory_region name="mgbe0_xpcs" size="0x10000" phys_addr="0x068a0000" />
+    <!-- host1x — the Tegra graphics fabric. Three 64 KiB MMIO ranges per
+         mainline tegra234.dtsi: common (channel/syncpt registers),
+         hypervisor (hyp registers), vm (per-VM registers).
+         Same SMMU-bypass approach as MGBE for first-pass DMA. -->
+    <memory_region name="host1x_common" size="0x10000" phys_addr="0x13e00000" />
+    <memory_region name="host1x_hyp"    size="0x10000" phys_addr="0x13e10000" />
+    <memory_region name="host1x_vm"     size="0x10000" phys_addr="0x13e40000" />
+    <!-- VIC (Visual Image Compositor) — 2D blit engine, host1x client.
+         256 KiB MMIO at 0x15340000. SPI 206 IRQ. -->
+    <memory_region name="vic"           size="0x40000" phys_addr="0x15340000" />
+
+    <protection_domain name="VMM" priority="254">
+        <program_image path="vmm.elf" />
+        <map mr="guest_ram" vaddr="0xc2000000" perms="rw"
+             setvar_vaddr="guest_ram_vaddr" />
+        <virtual_machine name="linux" >
+            <vcpu id="0" />
+            <map mr="guest_ram" vaddr="0xc2000000" perms="rwx" />
+            <map mr="serial"    vaddr="0xc280000"  perms="rw" cached="false" />
+            <!-- HSP regions passed to the guest uncached so Linux's
+                 mailbox driver sees the SPE's writes immediately. -->
+            <map mr="hsp_top0"  vaddr="0x03c00000" perms="rw" cached="false" />
+            <map mr="hsp_aon"   vaddr="0x0c150000" perms="rw" cached="false" />
+            <!-- BPMP shmem pages — uncached so writes by either side
+                 are immediately visible to the other. -->
+            <map mr="bpmp_tx"   vaddr="0x40070000" perms="rw" cached="false" />
+            <map mr="bpmp_rx"   vaddr="0x40071000" perms="rw" cached="false" />
+            <!-- MGBE0 MMIO regions, uncached. -->
+            <map mr="mgbe0_hv"   vaddr="0x06800000" perms="rw" cached="false" />
+            <map mr="mgbe0_mac"  vaddr="0x06810000" perms="rw" cached="false" />
+            <map mr="mgbe0_xpcs" vaddr="0x068a0000" perms="rw" cached="false" />
+            <!-- host1x + VIC MMIO regions, uncached. -->
+            <map mr="host1x_common" vaddr="0x13e00000" perms="rw" cached="false" />
+            <map mr="host1x_hyp"    vaddr="0x13e10000" perms="rw" cached="false" />
+            <map mr="host1x_vm"     vaddr="0x13e40000" perms="rw" cached="false" />
+            <map mr="vic"           vaddr="0x15340000" perms="rw" cached="false" />
+        </virtual_machine>
+        <!-- UARTC IRQ (TX — keep even though console moved to TCU so earlycon
+             still works for the first ~0.6s before tegra-tcu binds). -->
+        <irq irq="146" id="1" trigger="edge" />
+        <!-- HSP TOP0 IRQs: SPI 120-127 (shared mailboxes), SPI 176 (doorbell).
+             GIC IRQ = SPI + 32. trigger="level" matches the Tegra234 TRM
+             and mainline tegra234.dtsi (all HSP IRQs are LEVEL_HIGH=0x04).
+             Was "edge" — likely why TCU RX never reached us: a held-level
+             assertion on shared0 produces no edge for seL4 to latch. -->
+        <irq irq="208" id="2"  trigger="level" /> <!-- SPI 176 doorbell -->
+        <irq irq="152" id="3"  trigger="level" /> <!-- SPI 120 shared0 (TCU RX) -->
+        <irq irq="153" id="4"  trigger="level" /> <!-- SPI 121 shared1 -->
+        <irq irq="154" id="5"  trigger="level" /> <!-- SPI 122 shared2 -->
+        <irq irq="155" id="6"  trigger="level" /> <!-- SPI 123 shared3 -->
+        <irq irq="156" id="7"  trigger="level" /> <!-- SPI 124 shared4 -->
+        <irq irq="157" id="8"  trigger="level" /> <!-- SPI 125 shared5 -->
+        <irq irq="158" id="9"  trigger="level" /> <!-- SPI 126 shared6 -->
+        <irq irq="159" id="10" trigger="level" /> <!-- SPI 127 shared7 -->
+        <!-- HSP AON IRQs: SPI 133-136 (shared1-4). -->
+        <irq irq="165" id="11" trigger="level" /> <!-- SPI 133 aon shared1 (TCU TX) -->
+        <irq irq="166" id="12" trigger="level" /> <!-- SPI 134 aon shared2 -->
+        <irq irq="167" id="13" trigger="level" /> <!-- SPI 135 aon shared3 -->
+        <irq irq="168" id="14" trigger="level" /> <!-- SPI 136 aon shared4 -->
+        <!-- MGBE0 IRQ. Mainline DTS: SPI 384, level-high. GIC abs = 32+384 = 416. -->
+        <irq irq="416" id="15" trigger="level" /> <!-- SPI 384 mgbe0 macirq -->
+        <!-- host1x + VIC IRQs. host1x has 8 syncpt IRQs (SPI 448-455 = GIC 480-487)
+             plus 1 host1x general IRQ (SPI 263 = GIC 295). VIC has 1 IRQ
+             (SPI 206 = GIC 238). All level-high per mainline tegra234.dtsi. -->
+        <irq irq="480" id="16" trigger="level" /> <!-- SPI 448 host1x syncpt0 -->
+        <irq irq="481" id="17" trigger="level" /> <!-- SPI 449 host1x syncpt1 -->
+        <irq irq="482" id="18" trigger="level" /> <!-- SPI 450 host1x syncpt2 -->
+        <irq irq="483" id="19" trigger="level" /> <!-- SPI 451 host1x syncpt3 -->
+        <irq irq="484" id="20" trigger="level" /> <!-- SPI 452 host1x syncpt4 -->
+        <irq irq="485" id="21" trigger="level" /> <!-- SPI 453 host1x syncpt5 -->
+        <irq irq="486" id="22" trigger="level" /> <!-- SPI 454 host1x syncpt6 -->
+        <irq irq="487" id="23" trigger="level" /> <!-- SPI 455 host1x syncpt7 -->
+        <irq irq="295" id="24" trigger="level" /> <!-- SPI 263 host1x general -->
+        <irq irq="238" id="25" trigger="level" /> <!-- SPI 206 vic -->
+    </protection_domain>
+</system>
